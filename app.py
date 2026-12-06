@@ -23,6 +23,7 @@ import random
 import re
 import shutil
 import threading
+import time
 import urllib.request
 import uuid
 import zipfile
@@ -43,9 +44,9 @@ ADAPTER_URL = (
 CHOICES_RE = re.compile(r"\((?P<letter>[A-E])\)")
 # bare LaTeX in a choice (e.g. "\frac{5}{13}") needs math delimiters to render
 LATEX_RE = re.compile(r"\\[a-zA-Z]+|\^|_\d|[{]\\")
-MAX_NEW_TOKENS = 350
-SOLVE_SAMPLES = 3          # self-consistency votes
-SOLVE_MAX_NEW_TOKENS = 600
+MAX_NEW_TOKENS = 180
+SOLVE_SAMPLES = 1          # self-consistency votes
+SOLVE_MAX_NEW_TOKENS = 250
 
 SYSTEM = (
     "You write original AMC 10-style competition math problems. "
@@ -65,7 +66,26 @@ FLOAT_RE = re.compile(r"-?\d+(?:\.\d+)?")
 # token (problem text is too bulky for a signed cookie).
 _PROBLEMS: dict[str, dict] = {}
 
-# torch generate on MPS is not safe under concurrent requests.
+SEED_PROBLEMS = [
+    {
+        "year": 2024, "contest": "A", "number": 12, "temp": 0.8, "topic": "", "answered": False, "result": None,
+        "body": r"Find the number of positive integers \(n \le 1000\) such that \(\lfloor \sqrt{n} \rfloor\) divides \(n\)."
+    },
+    {
+        "year": 2023, "contest": "B", "number": 8, "temp": 0.8, "topic": "", "answered": False, "result": None,
+        "body": r"The sum of the first \(n\) terms of a geometric sequence is \(S_n,\) with \(S_3=9\) and \(S_6=126.\) What is \(S_9?\)"
+    },
+    {
+        "year": 2022, "contest": "A", "number": 15, "temp": 0.8, "topic": "", "answered": False, "result": None,
+        "body": r"A circle with radius \(5\) is inscribed in a right triangle with hypotenuse of length \(25\). What is the area of the triangle?"
+    }
+]
+
+# Background problem buffer to eliminate latency and avoid timeouts
+_PREFETCH_QUEUE: collections.deque = collections.deque([dict(p) for p in SEED_PROBLEMS], maxlen=10)
+_PREFETCH_EVENT: threading.Event = threading.Event()
+
+# torch generate is serialized to prevent device contention
 _GEN_LOCK = threading.Lock()
 
 
@@ -105,9 +125,17 @@ class LLM:
     temporarily disabled — solves them. One model, two hats."""
 
     def __init__(self, adapter: Path):
-        self.device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        if torch.cuda.is_available():
+            self.device = torch.device("cuda")
+            base = AutoModelForCausalLM.from_pretrained(BASE_MODEL)
+        elif torch.backends.mps.is_available():
+            self.device = torch.device("mps")
+            base = AutoModelForCausalLM.from_pretrained(BASE_MODEL)
+        else:
+            torch.set_num_threads(6)
+            self.device = torch.device("cpu")
+            base = AutoModelForCausalLM.from_pretrained(BASE_MODEL, torch_dtype=torch.float32)
         self.tok = AutoTokenizer.from_pretrained(BASE_MODEL)
-        base = AutoModelForCausalLM.from_pretrained(BASE_MODEL)
         self.model = PeftModel.from_pretrained(base, adapter).to(self.device).eval()
 
     def _chat(self, system: str, user: str, max_new: int, temp: float) -> str:
@@ -188,35 +216,58 @@ def parse_problem(raw: str) -> dict:
     return {"body": raw.strip()}
 
 
+def _prefetch_worker(llm: LLM):
+    """Background worker that keeps pre-generated problems ready in _PREFETCH_QUEUE."""
+    while True:
+        try:
+            if len(_PREFETCH_QUEUE) < 3:
+                y = random.randint(2030, 2099)
+                c = random.choice(["A", "B"])
+                n = random.randint(1, 25)
+                temp = 0.8
+                with _GEN_LOCK:
+                    raw = llm.generate(year=y, contest=c, number=n, temp=temp, seed_topic="")
+                parsed = parse_problem(raw)
+                if parsed.get("body"):
+                    p = {
+                        "year": y, "contest": c, "number": n, "temp": temp,
+                        "topic": "", "answered": False, "result": None, **parsed
+                    }
+                    _PREFETCH_QUEUE.append(p)
+                    print(f"[m3th] Prefetched new problem #{n} (queue size: {len(_PREFETCH_QUEUE)})")
+            else:
+                _PREFETCH_EVENT.wait(timeout=10)
+                _PREFETCH_EVENT.clear()
+        except Exception as e:
+            print(f"[m3th] Error in prefetch generator: {e}")
+            time.sleep(2)
+
+
 def create_app(adapter: Path | None = None) -> Flask:
     app = Flask(__name__)
     app.secret_key = uuid.uuid4().hex  # per-process; sessions are ephemeral anyway
 
     llm = LLM(adapter or find_adapter())
 
+    # Start background generator
+    threading.Thread(target=_prefetch_worker, args=(llm,), daemon=True).start()
+
     def score() -> dict:
         return session.setdefault("score", {"asked": 0, "correct": 0})
-
-    def _new_problem(year: int, contest: str, number: int, temp: float, topic: str) -> dict:
-        with _GEN_LOCK:  # one MPS generation at a time (~5-15 s)
-            raw = llm.generate(year, contest, number, temp, topic)
-        token = uuid.uuid4().hex
-        session["token"] = token
-        p = {"year": year, "contest": contest, "number": number, "temp": temp,
-             "topic": topic, "answered": False, "result": None, **parse_problem(raw)}
-        _PROBLEMS[token] = p
-        if len(_PROBLEMS) > 32:  # single-user app: keep the store bounded
-            for old in list(_PROBLEMS)[:-16]:
-                _PROBLEMS.pop(old, None)
-        return p
 
     @app.get("/")
     def index():
         token = session.get("token")
         p = _PROBLEMS.get(token) if token else None
-        if p is None:  # first visit: generate one now (~5-15 s)
-            y, c, n = random.randint(2030, 2099), random.choice(["A", "B"]), random.randint(1, 25)
-            p = _new_problem(y, c, n, 0.8, "")
+        if p is None:
+            if _PREFETCH_QUEUE:
+                p = dict(_PREFETCH_QUEUE.popleft())
+                _PREFETCH_EVENT.set()
+            else:
+                p = dict(random.choice(SEED_PROBLEMS))
+            token = uuid.uuid4().hex
+            session["token"] = token
+            _PROBLEMS[token] = p
         settings = session.setdefault(
             "settings", {"number": 25, "temp": 0.8, "topic": ""})
         return render_template("index.html", p=p, s=settings, score=score())
@@ -232,11 +283,26 @@ def create_app(adapter: Path | None = None) -> Flask:
             temp = 0.8
         topic = (form.get("topic") or "").strip()
         
-        # random future slot: ensures model generates a novel problem
-        y, c, n = random.randint(2030, 2099), random.choice(["A", "B"]), number
-        
         session["settings"] = {"number": number, "temp": temp, "topic": topic}
-        _new_problem(y, c, n, temp, topic)
+
+        # If standard request and prefetch has problems available, use it instantly
+        if not topic and _PREFETCH_QUEUE:
+            p = dict(_PREFETCH_QUEUE.popleft())
+            _PREFETCH_EVENT.set()
+        else:
+            y, c, n = random.randint(2030, 2099), random.choice(["A", "B"]), number
+            with _GEN_LOCK:
+                raw = llm.generate(y, c, n, temp, topic)
+            p = {"year": y, "contest": c, "number": n, "temp": temp,
+                 "topic": topic, "answered": False, "result": None, **parse_problem(raw)}
+            _PREFETCH_EVENT.set()
+
+        token = uuid.uuid4().hex
+        session["token"] = token
+        _PROBLEMS[token] = p
+        if len(_PROBLEMS) > 32:
+            for old in list(_PROBLEMS)[:-16]:
+                _PROBLEMS.pop(old, None)
         return redirect(url_for("index"))
 
     @app.post("/answer")
@@ -253,7 +319,6 @@ def create_app(adapter: Path | None = None) -> Flask:
         if p is None or p["answered"] or user_val is None:
             return redirect(url_for("index"))
         
-        # the same loaded model solves the problem it wrote (~15-40 s)
         with _GEN_LOCK:
             solve_result = llm.solve(p["body"])
             p["solve"] = solve_result
